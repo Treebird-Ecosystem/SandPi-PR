@@ -1,0 +1,56 @@
+#!/bin/bash
+# Interactive front end for pi-sandbox: asks for each job (name, repo, scope fence, prompt),
+# then the model, thinking level and base, shows the pi-sandbox command, and runs it on a yes.
+# pi-sandbox writes the clones and a run.sh; this prints run.sh for the owner to start. It never runs it,
+# because launching an outside agent is the owner's call (the outside-agent guard enforces that).
+#   ./pi-wizard        PI_SANDBOX=/path/to/pi-sandbox overrides where the tool is found.
+# Blank answers keep pi-sandbox's own defaults: the wizard passes only the flags you typed.
+set -euo pipefail
+die() { echo "pi-wizard: $1" >&2; exit 2; }
+for c in "${PI_SANDBOX:-}" "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/pi-sandbox"; do
+  [ -n "$c" ] && [ -x "$c" ] && { PS="$c"; break; }
+done
+[ -n "${PS:-}" ] || die "no pi-sandbox found (set PI_SANDBOX, or keep pi-wizard next to it)"
+
+ask() { local a; read -r -e -p "$1${2:+ [$2]}: " a || exit 1; printf '%s' "${a:-${2:-}}"; }
+# A repo is a path (~ expanded) or a name under ~/Dev; it must be a git checkout.
+repo_dir() { local r; for r in "${1/#\~/$HOME}" "$HOME/Dev/$1"; do
+  [ -n "$1" ] && git -C "$r" rev-parse --git-dir >/dev/null 2>&1 && { (cd "$r" && pwd -P); return; }; done; return 1; }
+
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+args=(); names=" "; repo=$(git rev-parse --show-toplevel 2>/dev/null || true); i=0
+echo "pi-wizard — one job per outside-agent run. Blank job name when you're done."
+while :; do
+  i=$((i + 1)); echo; echo "── job $i"
+  n=$(ask "Job name (letters, digits, . _ -)")
+  [ -z "$n" ] && { [ $i -gt 1 ] && break; echo "at least one job"; i=0; continue; }
+  [[ "$n" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "'$n': letters, digits, . _ - only"; i=$((i - 1)); continue; }
+  case "$names" in *" $n "*) echo "'$n' is already a job"; i=$((i - 1)); continue ;; esac
+  while :; do a=$(ask "Repo (path or ~/Dev name)" "$repo") || exit 1   # EOF ends the wizard, not just $()
+    r=$(repo_dir "$a") && { repo=$r; break; }; echo "not a git checkout"; done
+  fence=$(ask "Only change (scope fence, blank for none)")
+  echo "Prompt: paste or type it, then a line with just '.'  (a first line of ':e' opens \$EDITOR)"
+  f="$tmp/$n.prompt"; : > "$f"; first=1
+  while IFS= read -r line; do
+    [ "$line" = . ] && break
+    [ $first = 1 ] && [ "$line" = :e ] && { "${EDITOR:-vi}" "$f" </dev/tty >/dev/tty; break; }
+    printf '%s\n' "$line" >> "$f"; first=0
+  done
+  [ -s "$f" ] || { echo "empty prompt, job dropped"; i=$((i - 1)); continue; }
+  [ -n "$fence" ] && printf '\nScope: only change %s and the plumbing it needs. Leave everything else as it is.\n' "$fence" >> "$f"
+  args+=(--job "$n" --repo "$repo" --prompt-file "$f"); names+="$n "
+  b=$(ask "Branch (blank: pi/$n)"); [ -n "$b" ] && args+=(--branch "$b")
+done
+echo; echo "── all jobs"
+m=$(ask "Model (blank: google/gemini-4-neon)"); [ -n "$m" ] && args=(-m "$m" "${args[@]}")
+t=$(ask "Thinking (blank: medium)");             [ -n "$t" ] && args=(-t "$t" "${args[@]}")
+base=$(ask "Base commit for every job (blank: origin/main)")
+# ponytail: one base for all jobs; per-job --base when someone needs two
+if [ -n "$base" ]; then a2=(); prev=""
+  for x in "${args[@]}"; do a2+=("$x"); [ "$prev" = --job ] && a2+=(--base "$base"); prev=$x; done
+  args=("${a2[@]}"); fi
+
+echo; printf 'pi-sandbox'; printf ' %q' "${args[@]}"; echo
+[ "$(ask "Write the clones and run.sh? (y/N)")" = y ] || { echo "nothing written"; exit 0; }
+out=$("$PS" "${args[@]}") || die "pi-sandbox failed"
+echo; echo "Ready. Start the agents yourself with:"; echo "  ${out##*$'\n'}"

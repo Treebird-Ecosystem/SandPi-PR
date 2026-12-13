@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+# pi-sandbox — write a launcher that runs an outside coding agent (pi) on a repo under ./isolated-run (next to it).
+# usage: pi-sandbox [-m provider/id] [-t thinking] [-r root] [-p port] JOB [JOB…]
+#   -p    a local port the jobs may reach: a model server or a key relay (isolated-run --allow-local-port)
+#   JOB:  --job NAME --repo DIR [--base REF] [--branch NAME] (--prompt TEXT | --prompt-file FILE)
+#   -m    model, default google/gemini-4-neon          -t  thinking level, default medium
+#   -r    work root, default /private/tmp/pi-sandbox/<timestamp> (must be outside /Users: the sandbox
+#         refuses every write under /Users, so a clone there is read-only to the agent)
+#   --base   the commit the agent starts from, default origin/main (fetched first)
+#   --branch the branch it works on, default pi/NAME
+#
+# Now, for each job: a clone of DIR at REF on a new branch, in the work root, with a commit identity
+# and no remote. Then it prints the path of ROOT/launcher/run.sh, which the human runs: launching an
+# outside agent is the owner's call.
+# run.sh starts every job in parallel under ./isolated-run (macOS sandbox-exec), one log per job, and appends
+# "pi exit N" to each log so a watcher knows when a job is done. It then prints how to fetch each
+# branch back into DIR, because a reboot clears /private/tmp.
+# The sandbox only denies writes under /Users, and the agent has a shell, so run.sh and everything else
+# the owner acts on (prompts, logs, back.txt) sit in ROOT/launcher, which each job's isolated-run gets
+# as --deny, along with every other job's clone. A job can write its own folder, not the launcher.
+# Each job also runs with --confine-writes: no write outside its clone and throwaway HOME (otherwise
+# /opt/homebrew/bin and the like are writable, and the owner runs those). Known limit: the job
+# can read pi's provider login in its throwaway HOME and, having a shell and HTTPS, send it out. So a job
+# never gets the owner's own pi login: it logs in from PI_SANDBOX_AUTH_DIR (default ~/.pi/sandbox-agent), an
+# auth.json holding only keys made for outside jobs, which the owner can restrict and rotate.
+#
+# ponytail: one clone per job, no worktree: a worktree's .git file points back under /Users, which the
+# sandbox can't read. Output goes through `| cat >`: pi's node aborted at startup (exit 134) when its
+# stdout was a file in a directory the sandbox denies (2026-11-20).
+set -euo pipefail
+umask 077   # prompts, logs and status hold the job's work: owner-only, even under a shared /private/tmp
+model=google/gemini-4-neon; thinking=medium; root=""
+names=(); repos=(); bases=(); branches=(); prompts=()
+die() { echo "pi-sandbox: $1" >&2; exit 2; }
+need() { [ -n "${j_name:-}" ] || die "$1 comes after --job NAME"; }
+add_job() { # flushes the job being parsed
+  [ -n "${j_name:-}" ] || return 0
+  [ -n "${j_repo:-}" ] || die "job $j_name: --repo is required"
+  [ -n "${j_prompt:-}" ] || die "job $j_name: --prompt or --prompt-file is required"
+  names+=("$j_name"); repos+=("$j_repo"); bases+=("${j_base:-origin/main}"); branches+=("${j_branch:-pi/$j_name}"); prompts+=("$j_prompt")
+  j_name=""; j_repo=""; j_base=""; j_branch=""; j_prompt=""
+}
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -m) model="${2:?}"; shift 2 ;;
+    -t) thinking="${2:?}"; shift 2 ;;
+    -r) root="${2:?}"; shift 2 ;;
+    -p) port="${2:?}"; shift 2 ;;
+    --job) add_job; j_name="${2:?}"; [[ "$j_name" =~ ^[A-Za-z0-9._-]+$ ]] || die "job name '$j_name': letters, digits, . _ - only"; shift 2 ;;
+    --repo) need "$1"; j_repo="$(cd "${2:?}" 2>/dev/null && pwd -P)" || die "--repo $2 is not a directory"; shift 2 ;;
+    --base) need "$1"; j_base="${2:?}"; shift 2 ;;
+    --branch) need "$1"; j_branch="${2:?}"; shift 2 ;;
+    --prompt) need "$1"; j_prompt="${2:?}"; shift 2 ;;
+    --prompt-file) need "$1"; j_prompt="$(cat "${2:?}")" || die "cannot read $2"; shift 2 ;;
+    -h|--help) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) die "unknown argument '$1' (see --help)" ;;
+  esac
+done
+add_job
+[ ${#names[@]} -gt 0 ] || die "no --job given (see --help)"
+ok_id() { [[ "$2" =~ ^[A-Za-z0-9._/:+@-]+$ ]] || die "$1 '$2': letters, digits and . _ / : + @ - only"; }   # it lands in run.sh
+ok_id -m "$model"; ok_id -t "$thinking"   # @ for Workers AI ids (workersai/@cf/…); run.sh quotes both with %q
+[ -z "${port:-}" ] || { [[ "$port" =~ ^[0-9]{4,5}$ ]] && [ "$port" -ge 1024 ] && [ "$port" -le 65535 ]; } || die "-p '$port': a port 1024-65535"
+for n in "${names[@]}"; do [ "$n" != launcher ] || die "job name 'launcher' is reserved for the launcher's folder"; done
+dup=$(printf '%s\n' "${names[@]}" | sort | uniq -d); [ -z "$dup" ] || die "job name used twice: $dup"
+
+root="${root:-/private/tmp/pi-sandbox/$(date +%Y%m%d-%H%M%S)}"
+under_users() { case "$1/" in /Users/*) die "work root $root is under /Users: the sandbox can't write there" ;; esac; }
+under_users "$root"; mkdir -p "$root"; root="$(cd "$root" && pwd -P)"; under_users "$root"; chmod 700 "$root"   # before and after symlinks resolve
+IR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/isolated-run"; [ -x "$IR" ] || die "no isolated-run next to this script"
+A="${PI_SANDBOX_AUTH_DIR:-$HOME/.pi/sandbox-agent}"
+# Absolute and symlink-free, so run.sh (which cd's into a job clone) opens the folder checked here.
+A="$(cd "$A" 2>/dev/null && pwd -P)" || die "no outside-job login folder ${PI_SANDBOX_AUTH_DIR:-$HOME/.pi/sandbox-agent} (see --help)"
+own="$(cd "${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}" 2>/dev/null && pwd -P)" || own=""
+[ "$A" != "$own" ] || die "PI_SANDBOX_AUTH_DIR is your own pi login ($A): jobs get a key made for them, not yours"
+[ ! -L "$A/auth.json" ] && [ ! "$A/auth.json" -ef "$own/auth.json" ] || die "$A/auth.json is a link to another login: put a key made for outside jobs there"
+case "$A/" in "$root"/*) die "the outside-job login $A is inside the work root, which jobs can write" ;; esac
+jq -e --arg p "${model%%/*}" 'has($p)' "$A/auth.json" >/dev/null 2>&1 \
+  || die "no '${model%%/*}' login in $A/auth.json: jobs never get your own pi login. Put a key made for outside jobs there (restricted, rotatable), e.g. {\"${model%%/*}\": {\"type\": \"api_key\", \"key\": \"…\"}}, chmod 600"
+C="$root/launcher"; [ ! -e "$C" ] || die "$C already exists"; mkdir "$C"
+
+for i in "${!names[@]}"; do
+  n=${names[$i]}; repo=${repos[$i]}; base=${bases[$i]}; br=${branches[$i]}; w="$root/$n"
+  [ ! -e "$w" ] || die "$w already exists"
+  case "$base" in origin/*) git -C "$repo" fetch -q origin "${base#origin/}" || echo "pi-sandbox: fetch of $base failed, using the local copy" >&2 ;; esac
+  sha=$(git -C "$repo" rev-parse --verify "$base^{commit}") || die "job $n: $base is not a commit in $repo"
+  # Only the base and its history, fetched into a new repo: a clone would copy DIR's whole object store
+  # (other branches, blobs a reset left behind), and a hardlinked object would be DIR's own file.
+  git init -q "$w" && git -C "$w" fetch -q --no-tags "$repo" "$sha" && git -C "$w" checkout -q -b "$br" "$sha"
+  git -C "$w" config user.name "$n (${model#*/} via pi)"; git -C "$w" config user.email "pi-sandbox@localhost"
+  { printf '%s\n\n' "${prompts[$i]}"
+    printf '(Setup note: you are already on branch %s in a sandbox. Work only in this folder: the launcher and the folders of other jobs are locked; the network allows HTTPS only. Bun is on PATH when the host has it; other tools may not be. Do not install anything (no installer scripts, no global or package installs): if a tool you need is missing, say so. Commit your work on this branch when done, with clear messages.)\n' "$br"
+  } > "$C/$n.prompt"
+  printf '  git -C %q fetch %q %q   # then: git -C %q log --stat %s..%q\n' "$repo" "$w" "$br:$br" "$repo" "${sha:0:12}" "$br" >> "$C/back.txt"
+done
+
+q() { printf '%q' "$1"; }
+{
+  echo '#!/usr/bin/env bash'
+  echo "# Generated by pi-sandbox $(date '+%Y-%m-%d %H:%M'): ${#names[@]} job(s), $(q "$model") at $(q "$thinking") thinking."
+  echo '# Each job runs pi under isolated-run (sandbox-exec, cleared env, throwaway HOME; /Users is'
+  echo '# unreadable). Logs: <job>.log in this folder; "pi exit N" marks the end.'
+  echo "S=$(q "$root"); C=\"\$S/launcher\"; IR=$(q "$IR")"
+  echo "export PI_CODING_AGENT_DIR=$(q "$A")   # the outside-job login, never ~/.pi/agent; the oauth renewal uses it too"
+  printf 'JOBS=('; printf ' %q' "${names[@]}"; echo ' )'
+  echo 'run() { # $1 = job name. It may write its own clone only: the launcher and the other clones are --deny.'
+  echo '  local d=(--deny "$C") o; for o in "${JOBS[@]}"; do [ "$o" = "$1" ] || d+=(--deny "$S/$o"); done'
+  echo '  ( cd "$S/$1" && "$IR" --work "$PWD" "${d[@]}" --confine-writes'"${port:+ --allow-local-port $port}"' --model '"$(q "$model")"' \'
+  echo '      --status-out "$C/$1.status" -- pi -p --model '"$(q "$model")"' --thinking '"$(q "$thinking")"' "$(cat "$C/$1.prompt")" 2>&1 | cat > "$C/$1.log"'
+  echo '    echo "pi exit ${PIPESTATUS[0]}" >> "$C/$1.log" ) &'
+  echo '}'
+  echo 'for j in "${JOBS[@]}"; do run "$j"; done'
+  echo 'wait'
+  echo 'echo "all pi jobs done; each log ends with its exit code. Bring the branches back before a reboot clears $S:"'
+  echo 'cat "$C/back.txt"'
+} > "$C/run.sh"
+chmod +x "$C/run.sh"
+echo "$C/run.sh"

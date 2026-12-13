@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+# isolated-run — run pi under macOS sandbox-exec with a cleared environment, a throwaway HOME and one
+# provider's login. pi-sandbox's run.sh calls it once per job. Trimmed to pi from the isolated-run in a private code-review tool.
+# usage: isolated-run --work <dir> --model <provider/id> [--auth-dir <dir>] [--status-out <file>]
+#                     [--deny <path>]… [--confine-writes] [--allow-local-port <n>] -- pi …
+#
+# The command runs under sandbox-exec, or it is not run (exit 12: not macOS, no login, setup failed).
+# What it gets:
+#   files   read: --work, pi's own install dir, the throwaway HOME. The rest of /Users, /Volumes,
+#           /private/tmp and /private/var/folders is denied. Write: denied under /Users.
+#           --confine-writes: no write anywhere but --work, the throwaway HOME and the tty/null
+#           devices (otherwise an owner-writable dir such as /opt/homebrew/bin is writable, and the
+#           owner runs what is in it). --deny <path> (repeatable, symlinks resolved): no read or write
+#           in <path> whatever else allows it, and no write to a directory above it, so it cannot be
+#           renamed out from under the rule.
+#   sockets unix sockets are denied except mDNSResponder (DNS).
+#   network tcp 443. --allow-local-port <n> (1024-65535) adds tcp localhost:<n> and nothing else local,
+#           for a model served on this machine (LM Studio 1234, Ollama 11434) or a local key relay.
+#           Whatever else listens on that port is reachable too, so name only the model server's.
+#   env     PATH (bun when the host has one outside /Users, node's dir, pi's dir, /usr/bin:/bin), HOME,
+#           TMPDIR, LANG, PI_CODING_AGENT_DIR. Nothing else of the caller's environment.
+#   login   a new auth.json holding the entry of --model's provider from <auth-dir>/auth.json
+#           (default $PI_CODING_AGENT_DIR, else ~/.pi/agent) and no other. An api_key entry goes as
+#           {type, key}; an oauth entry goes with a placeholder for its refresh token and must have
+#           $min_token_minutes left (pi cannot renew it in here: log in again on the host).
+#           models.json goes when no apiKey or credential-named header looks like a secret.
+#           Of settings.json only the retry block goes: the rest can name packages, extensions or a
+#           shell prefix, which are code.
+# --status-out gets the reason of a refusal, so a caller can log it without reading pi's output.
+# Known limit: pi's tools run inside the same sandbox as pi, so the model can read the key it was
+# given and, with a shell and HTTPS, send it out. Give jobs a key made for them, restricted and rotatable.
+set -uo pipefail
+status_out=""; deny=(); confine=""; local_port=""; work=""; model=""
+auth_dir="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
+min_token_minutes=20
+die() { echo "isolated-run: $1" >&2; [ -z "$status_out" ] || printf 'isolated-run: %s\n' "$1" > "$status_out" 2>/dev/null; exit 12; }
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --work) work="${2:-}"; shift 2 ;;
+    --model) model="${2:-}"; shift 2 ;;
+    --auth-dir) auth_dir="${2:-}"; shift 2 ;;
+    --status-out) status_out="${2:-}"; shift 2 ;;
+    --deny) deny+=("${2:-}"); shift 2 ;;
+    --confine-writes) confine=1; shift ;;
+    --allow-local-port) local_port="${2:-}"; shift 2 ;;
+    --) shift; break ;;
+    *) die "unknown option '$1'" ;;
+  esac
+done
+sbx="${ISOLATED_RUN_SANDBOX_EXEC:-/usr/bin/sandbox-exec}"   # the override is for tests
+[ -x "$sbx" ] || die "there is no $sbx (macOS only): pi is not run"
+[ $# -gt 0 ] || die "no command"
+real() { (cd "$1" 2>/dev/null && pwd -P); }
+work="$(real "$work")" || die "--work is not a directory"
+[ -z "$local_port" ] || { [[ "$local_port" =~ ^[0-9]{4,5}$ ]] && [ "$local_port" -ge 1024 ] && [ "$local_port" -le 65535 ]; } \
+  || die "--allow-local-port '$local_port': want a port 1024-65535"
+denyd=()   # -D DENYn=<realpath> for sandbox-exec
+for i in ${deny[@]+"${!deny[@]}"}; do
+  d="$(readlink -f "${deny[$i]}")" && [ -e "$d" ] || die "--deny ${deny[$i]} does not exist"
+  denyd+=(-D "DENY$i=$d")
+done
+# The real file, not a symlink to it: ~/.bun/bin/pi is a link in a directory the sandbox cannot read.
+# Its install dir is what pi may read of itself.
+bin="$(command -v "$1")" && bin="$(readlink -f "$bin")" && [ -x "$bin" ] || die "cannot find '$1'"
+shift
+case "$bin" in */node_modules/*) rt="${bin%%/node_modules/*}/node_modules" ;; *) rt="${bin%/*}" ;; esac
+node="$(command -v node)" && node="$(readlink -f "$node")" || node=""
+
+home="$(mktemp -d "${TMPDIR:-/tmp}/isolated-home.XXXXXX")" && home="$(real "$home")" || die "cannot make a throwaway HOME"
+child=""
+trap '[ -z "$child" ] || kill -KILL -- "-$child" 2>/dev/null; rm -rf "$home"' EXIT   # it holds a key
+trap '[ -z "$child" ] || { kill -TERM -- "-$child"; sleep 1; kill -KILL -- "-$child"; } 2>/dev/null; exit 143' TERM INT HUP
+mkdir "$home/tmp" "$home/pi-agent" || die "cannot write the throwaway HOME"
+# bun alone on PATH: a job without it fetched bun's installer over 443 and ran it. A symlink to the
+# first bun outside /Users (unreadable in here), never the whole of /opt/homebrew/bin.
+bunpath=""
+for c in /opt/homebrew/bin/bun /usr/local/bin/bun; do
+  r="$(/bin/realpath "$c" 2>/dev/null)" || continue
+  case "$r" in /Users/*) continue ;; esac
+  [ -x "$r" ] && mkdir -p "$home/bun" && ln -s "$r" "$home/bun/bun" && { bunpath="$home/bun:"; break; }
+done
+
+# One provider's login, rebuilt: never the host's auth.json, which may hold every provider's.
+auth="$auth_dir/auth.json"; provider="${model%%/*}"
+[ -n "$provider" ] || die "--model wants provider/id"
+case "$(jq -r --arg p "$provider" '.[$p].type // empty' "$auth" 2>/dev/null)" in
+  api_key) keep='{type, key}' ;;
+  oauth)
+    s="$(jq -r --arg p "$provider" '.[$p] | if (.access | type) == "string" and (.expires | type) == "number" then (.expires / 1000 - now | floor) else empty end' "$auth" 2>/dev/null)"
+    [[ $s =~ ^-?[0-9]+$ ]] || die "the $provider login in $auth has no usable access token or expiry: log in again on the host"
+    [ "$s" -ge $((min_token_minutes * 60)) ] || die "the $provider access token has less than $min_token_minutes minutes left: log in again on the host (pi /login)"
+    keep='{type, access, refresh: "withheld-by-isolated-run", expires} + (if has("accountId") then {accountId} else {} end)' ;;
+  *) die "no api_key or oauth login for provider '$provider' in $auth" ;;
+esac
+jq --arg p "$provider" "{(\$p): (.[\$p] | $keep)}" "$auth" > "$home/pi-agent/auth.json" || die "cannot write the throwaway auth.json"
+# models.json is settings, but an apiKey or a header may hold a literal secret or a !command.
+if [ -f "$auth_dir/models.json" ]; then
+  if jq -e '[.. | objects | (.apiKey?, (.headers? | objects | to_entries[] | select(.key | test("auth|key|token|secret|cookie"; "i")) | .value)) | strings | select(length >= 16 or startswith("!"))] | length == 0' "$auth_dir/models.json" > /dev/null 2>&1; then
+    cp "$auth_dir/models.json" "$home/pi-agent/" || die "cannot copy $auth_dir/models.json"
+  else
+    echo "isolated-run: $auth_dir/models.json holds a credential-looking apiKey or header (or is not JSON): not copied" >&2
+  fi
+fi
+if [ -f "$auth_dir/settings.json" ]; then
+  jq -e 'if has("retry") then {retry} else empty end' "$auth_dir/settings.json" > "$home/pi-agent/settings.json" 2>/dev/null \
+    || rm -f "$home/pi-agent/settings.json"
+fi
+vars=("PATH=${bunpath}${node:+${node%/*}:}${bin%/*}:/usr/bin:/bin" "HOME=$home" "TMPDIR=$home/tmp" "LANG=${LANG:-en_US.UTF-8}" "PI_CODING_AGENT_DIR=$home/pi-agent")
+
+# Later rules win. Paths are realpaths (/private/…), which is what the sandbox matches on.
+profile="(version 1)(allow default)
+(deny file-read* (subpath \"/Users\") (subpath \"/Volumes\") (subpath \"/private/tmp\") (subpath \"/private/var/folders\"))
+(allow file-read-metadata (path-ancestors (param \"WORK\")) (path-ancestors (param \"RUNTIME\")) (path-ancestors (param \"FAKEHOME\")))
+(allow file-read* (subpath (param \"WORK\")) (subpath (param \"RUNTIME\")) (subpath (param \"FAKEHOME\")))
+(deny file-write* (subpath \"/Users\"))${confine:+
+(deny file-write* (subpath \"/\"))
+(allow file-write* (subpath (param \"WORK\")) (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/tty\") (literal \"/dev/dtracehelper\") (subpath \"/dev/fd\") (regex #\"^/dev/ttys[0-9]+\$\"))}
+(allow file-write* (subpath (param \"FAKEHOME\")))
+(deny network-outbound (remote unix-socket))
+(allow network-outbound (remote unix-socket (path-literal \"/private/var/run/mDNSResponder\")))
+(deny network-outbound (remote ip))
+(allow network-outbound (remote tcp \"*:443\"))${local_port:+
+(allow network-outbound (remote tcp \"localhost:$local_port\"))}"
+for i in ${deny[@]+"${!deny[@]}"}; do   # last: later rules win
+  profile="$profile
+(deny file-read* file-write* (subpath (param \"DENY$i\")))
+(deny file-write* (path-ancestors (param \"DENY$i\")))"
+done
+
+cd "$work" || die "cannot enter --work"
+# Not exec: the throwaway HOME holds a key and has to be removed afterwards. Its own process group,
+# so a signal takes pi's children with it. env -i: nothing of the caller's environment gets through.
+set -m
+/usr/bin/env -i "${vars[@]}" "$sbx" -p "$profile" -D "WORK=$work" -D "RUNTIME=$rt" -D "FAKEHOME=$home" \
+  ${denyd[@]+"${denyd[@]}"} "$bin" "$@" <&0 &
+child=$!
+wait "$child"; rc=$?
+while kill -0 "$child" 2>/dev/null; do wait "$child"; rc=$?; done   # a trapped signal ends the first wait early
+exit "$rc"
