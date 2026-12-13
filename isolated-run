@@ -13,6 +13,11 @@
 #           owner runs what is in it). --deny <path> (repeatable, symlinks resolved): no read or write
 #           in <path> whatever else allows it, and no write to a directory above it, so it cannot be
 #           renamed out from under the rule.
+#   commits --work itself cannot be deleted or renamed, and nothing in --work/.git/objects can be
+#           deleted, truncated or rewritten except git's own tmp_* and *.lock files. So an rm -rf
+#           (a job's test once deleted its whole clone) leaves every commit recoverable:
+#           cp -R <work>/.git/objects into a fresh repo, then git log <sha> / git fsck --lost-found.
+#           An explicit git gc fails in here; pi-sandbox sets gc.auto 0 so git never needs one.
 #   sockets unix sockets are denied except mDNSResponder (DNS).
 #   network tcp 443. --allow-local-port <n> (1024-65535) adds tcp localhost:<n> and nothing else local,
 #           for a model served on this machine (LM Studio 1234, Ollama 11434) or a local key relay.
@@ -116,6 +121,9 @@ profile="(version 1)(allow default)
 (deny file-write* (subpath \"/\"))
 (allow file-write* (subpath (param \"WORK\")) (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/tty\") (literal \"/dev/dtracehelper\") (subpath \"/dev/fd\") (regex #\"^/dev/ttys[0-9]+\$\"))}
 (allow file-write* (subpath (param \"FAKEHOME\")))
+(deny file-write-unlink (literal (param \"WORK\")))
+(deny file-write-data file-write-mode file-write-unlink (subpath (param \"OBJ\")))
+(allow file-write-data file-write-mode file-write-unlink (require-all (subpath (param \"OBJ\")) (regex #\"/(tmp_[^/]*|[^/]*\\.lock)\$\")))
 (deny network-outbound (remote unix-socket))
 (allow network-outbound (remote unix-socket (path-literal \"/private/var/run/mDNSResponder\")))
 (deny network-outbound (remote ip))
@@ -131,7 +139,7 @@ cd "$work" || die "cannot enter --work"
 # Not exec: the throwaway HOME holds a key and has to be removed afterwards. Its own process group,
 # so a signal takes pi's children with it. env -i: nothing of the caller's environment gets through.
 set -m
-/usr/bin/env -i "${vars[@]}" "$sbx" -p "$profile" -D "WORK=$work" -D "RUNTIME=$rt" -D "FAKEHOME=$home" \
+/usr/bin/env -i "${vars[@]}" "$sbx" -p "$profile" -D "WORK=$work" -D "OBJ=$work/.git/objects" -D "RUNTIME=$rt" -D "FAKEHOME=$home" \
   ${denyd[@]+"${denyd[@]}"} "$bin" "$@" <&0 &
 child=$!
 wait "$child"; rc=$?

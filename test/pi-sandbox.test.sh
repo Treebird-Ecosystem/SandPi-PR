@@ -112,6 +112,13 @@ if [ -x /usr/bin/sandbox-exec ]; then
   want='{"prov":{"type":"api_key","key":"k"}}|{"retry":{"maxRetries":9}}|0|none'
   check '[ "$got" = "$want" ]' "sandboxed: one provider's login, retry-only settings, real HOME unreadable, env cleared ($got)"
   check '! "${BIN%/*}/isolated-run" --work "$T/work/snow" --model nope/x -- /bin/true 2>/dev/null' "refuses a model whose provider has no login"
+  # committed work survives an rm -rf of the clone: objects and the work root are undeletable
+  check '[ "$(git -C "$T/work/snow" config gc.auto)" = 0 ]' "the clone has gc.auto 0"
+  env -i HOME="$HOME" PATH="/usr/bin:/bin" PI_CODING_AGENT_DIR="$T/auth" "${BIN%/*}/isolated-run" --work "$T/work/snow" --model prov/x -- /bin/sh -c 'echo c > c && git add c && git -c user.name=t -c user.email=t@t commit -qm c && git rev-parse HEAD > "$HOME/tmp/sha"; cp "$HOME/tmp/sha" sha.txt' >/dev/null 2>&1
+  sha=$(cat "$T/work/snow/sha.txt" 2>/dev/null); rm -f "$T/work/snow/sha.txt"
+  env -i HOME="$HOME" PATH="/usr/bin:/bin" PI_CODING_AGENT_DIR="$T/auth" "${BIN%/*}/isolated-run" --work "$T/work/snow" --model prov/x -- /bin/sh -c 'o=$(find .git/objects -type f -path "*/??/*" | head -1); (: > "$o") 2>/dev/null; rm -rf "$PWD"; touch "$HOME/tmp/rm-ran"; ls -a > "$HOME/tmp/left"' >/dev/null 2>&1
+  mkdir "$T/rec" && git -C "$T/rec" init -q && cp -R "$T/work/snow/.git/objects/." "$T/rec/.git/objects/" 2>/dev/null
+  check '[ -n "$sha" ] && [ -d "$T/work/snow" ] && git -C "$T/rec" cat-file -e "$sha" && [ -z "$(git -C "$T/rec" fsck 2>&1 | grep -i -E "error|corrupt|missing")" ]' "sandboxed: a commit made inside survives rm -rf of the clone and an object truncation"
   # --allow-local-port against a real listener on 127.0.0.1: open with the port, blocked without or with another
   if command -v python3 >/dev/null; then
     python3 -c 'import socket,time;s=socket.socket();s.bind(("127.0.0.1",0));s.listen(9);print(s.getsockname()[1],flush=True);time.sleep(20)' > "$T/port" & LP=$!

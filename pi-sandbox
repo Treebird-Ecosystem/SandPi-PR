@@ -87,7 +87,7 @@ for i in "${!names[@]}"; do
   # Only the base and its history, fetched into a new repo: a clone would copy DIR's whole object store
   # (other branches, blobs a reset left behind), and a hardlinked object would be DIR's own file.
   git init -q "$w" && git -C "$w" fetch -q --no-tags "$repo" "$sha" && git -C "$w" checkout -q -b "$br" "$sha"
-  git -C "$w" config user.name "$n (${model#*/} via pi)"; git -C "$w" config user.email "pi-sandbox@localhost"
+  git -C "$w" config user.name "$n (${model#*/} via pi)"; git -C "$w" config user.email "pi-sandbox@localhost"; git -C "$w" config gc.auto 0; git -C "$w" config maintenance.auto false   # objects are undeletable in the sandbox
   { printf '%s\n\n' "${prompts[$i]}"
     printf '(Setup note: you are already on branch %s in a sandbox. Work only in this folder: the launcher and the folders of other jobs are locked; the network allows HTTPS only. Bun is on PATH when the host has it; other tools may not be. Do not install anything (no installer scripts, no global or package installs): if a tool you need is missing, say so. Commit your work on this branch when done, with clear messages.)\n' "$br"
   } > "$C/$n.prompt"
