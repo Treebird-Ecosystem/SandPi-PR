@@ -43,6 +43,9 @@ cat /private/tmp/pi-sandbox/<time>/launcher/back.txt   # how to fetch each branc
 
 `./pi-sandbox --help` lists the flags. Some you may need:
 
+- `-i`: one job, interactive: `run.sh` opens pi's terminal UI in your terminal, so you watch and steer it live.
+  Without `-i`, jobs run in the background and `launcher/watch.sh <job>` follows a job's log live.
+
 - `-m provider/id`: any pi model id, including Workers AI ids with `@` (`workersai/@cf/…`).
 - `-p <port>`: lets jobs reach `localhost:<port>`, for a model served on this machine (LM Studio 1234,
   Ollama 11434) or a local key relay. Anything else listening on that port is reachable too.
