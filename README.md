@@ -1,4 +1,4 @@
-# pi-sandbox
+# SandPi-PR
 
 Run the [pi](https://pi.dev) coding agent on your repos in parallel, each job in a macOS sandbox, then
 review the branches it made.
