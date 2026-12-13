@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/logo.png" alt="SandPi-PR: a sandpiper in Amazigh geometric style" width="320"></p>
+
 # SandPi-PR
 
 Run the [pi](https://pi.dev) coding agent on your repos in parallel, each job in a macOS sandbox, then
