@@ -54,7 +54,7 @@ check 'grep -q -- "--allow-local-port 18741 " "$T/wai/launcher/run.sh" && ! grep
 
 check 'grep -q -- "pi --mode json --model" "$R" && [ -x "$T/work/launcher/watch.sh" ] && bash -n "$T/work/launcher/watch.sh"' "background jobs stream JSON events to the log, with a watch.sh to follow them"
 "$BIN" -r "$T/wi" -i --job solo --repo "$T/repo" --prompt p >/dev/null 2>&1
-check 'grep -q -- "-- pi --model" "$T/wi/launcher/run.sh" && ! grep -q -- "--mode json\|| cat >" "$T/wi/launcher/run.sh" && bash -n "$T/wi/launcher/run.sh"' "-i runs one job in the foreground on the terminal (no pipe, no json)"
+check 'grep -q -- "--foreground --model" "$T/wi/launcher/run.sh" && grep -q -- "-- pi --model" "$T/wi/launcher/run.sh" && ! grep -q -- "--mode json\|| cat >" "$T/wi/launcher/run.sh" && bash -n "$T/wi/launcher/run.sh"' "-i runs one job in the foreground on the terminal (no pipe, no json)"
 
 refuse() { "$BIN" "$@" >/dev/null 2>&1; [ $? = 2 ]; }
 check 'refuse -r "$T/w2"' "refuses with no job"
@@ -124,6 +124,11 @@ if [ -x /usr/bin/sandbox-exec ]; then
   env -i HOME="$HOME" PATH="/usr/bin:/bin" PI_CODING_AGENT_DIR="$T/auth" "${BIN%/*}/isolated-run" --work "$T/work/snow" --model prov/x -- /bin/sh -c 'o=$(find .git/objects -type f -path "*/??/*" | head -1); (: > "$o") 2>/dev/null; rm -rf "$PWD"; touch "$HOME/tmp/rm-ran"; ls -a > "$HOME/tmp/left"' >/dev/null 2>&1
   mkdir "$T/rec" && git -C "$T/rec" init -q && cp -R "$T/work/snow/.git/objects/." "$T/rec/.git/objects/" 2>/dev/null
   check '[ -n "$sha" ] && [ -d "$T/work/snow" ] && git -C "$T/rec" cat-file -e "$sha" && [ -z "$(git -C "$T/rec" fsck 2>&1 | grep -i -E "error|corrupt|missing")" ]' "sandboxed: a commit made inside survives rm -rf of the clone and an object truncation"
+  # --foreground (pi-sandbox -i): in a terminal, the command is in its foreground group and can set raw mode, still
+  # sandboxed (a write outside the clone is refused). Without it, a background group would be stopped by SIGTTOU.
+  printf '#!/bin/bash\nfg=$(ps -o tpgid= -p $$ | tr -d " "); me=$(ps -o pgid= -p $$ | tr -d " ")\nstty raw -echo && stty sane && [ "$fg" = "$me" ] && echo FG-RAW-OK; echo x > %s/fg-outside\n' "$T" > "$T/work/snow/fg.sh"; chmod +x "$T/work/snow/fg.sh"
+  fgout=$(script -q /dev/null env -i HOME="$HOME" PATH="/usr/bin:/bin" TERM=xterm PI_CODING_AGENT_DIR="$T/auth" "${BIN%/*}/isolated-run" --work "$T/work/snow" --model prov/x --foreground --confine-writes -- "$T/work/snow/fg.sh" < /dev/null 2>&1 | tr -d '\r')
+  check '[[ "$fgout" == *FG-RAW-OK* ]] && [ ! -e "$T/fg-outside" ]' "sandboxed, --foreground: the command owns the terminal (raw mode works) and is still confined"
   # --allow-local-port against a real listener on 127.0.0.1: open with the port, blocked without or with another
   if command -v python3 >/dev/null; then
     python3 -c 'import socket,time;s=socket.socket();s.bind(("127.0.0.1",0));s.listen(9);print(s.getsockname()[1],flush=True);time.sleep(20)' > "$T/port" & LP=$!

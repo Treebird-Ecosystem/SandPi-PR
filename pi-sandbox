@@ -117,7 +117,7 @@ q() { printf '%q' "$1"; }
   echo '  local d=(--deny "$C") o; for o in "${JOBS[@]}"; do [ "$o" = "$1" ] || d+=(--deny "$S/$o"); done'
   if [ -n "${interactive:-}" ]; then
     # In the foreground on your terminal: pi sees a tty on stdin and stdout and opens its UI.
-    echo "  ( cd \"\$S/\$1\" && $ir $pi ); echo \"pi exit \$?\""
+    echo "  ( cd \"\$S/\$1\" && ${ir/ --model / --foreground --model } $pi ); echo \"pi exit \$?\""
     echo '}'
     echo 'run "${JOBS[0]}"'
     echo 'echo "Bring the branch back before a reboot clears $S:"'
