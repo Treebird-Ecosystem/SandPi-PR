@@ -7,7 +7,9 @@ pass=0; fail=0
 ok()  { echo "  ok   — $1"; pass=$((pass+1)); }
 bad() { echo "  FAIL — $1"; fail=$((fail+1)); }
 check() { if eval "$1"; then ok "$2"; else bad "$2"; fi; }
-T=$(mktemp -d /tmp/pi-sandbox-test.XXXX); T=$(cd "$T" && pwd -P); trap 'rm -rf "$T"' EXIT
+# ${TMPDIR:-/tmp}, and stop if it fails: an empty T made `cd ""` stay in the cwd and the trap delete it.
+T=$(mktemp -d "${TMPDIR:-/tmp}/pi-sandbox-test.XXXX") && T=$(cd "$T" && pwd -P) && [ -n "$T" ] || { echo "pi-sandbox test: cannot make a temp dir" >&2; exit 1; }
+trap 'rm -rf "$T"' EXIT
 mkdir "$T/auth"; echo '{"prov": {"type": "api_key", "key": "k"}, "google": {"type": "api_key", "key": "k"}}' > "$T/auth/auth.json"
 export PI_SANDBOX_AUTH_DIR="$T/auth"
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
