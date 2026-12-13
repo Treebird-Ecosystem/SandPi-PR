@@ -23,7 +23,8 @@
 #           for a model served on this machine (LM Studio 1234, Ollama 11434) or a local key relay.
 #           Whatever else listens on that port is reachable too, so name only the model server's.
 #   env     PATH (bun when the host has one outside /Users, node's dir, pi's dir, /usr/bin:/bin), HOME,
-#           TMPDIR, LANG, PI_CODING_AGENT_DIR. Nothing else of the caller's environment.
+#           TMPDIR, LANG, PI_CODING_AGENT_DIR, and TERM/COLORTERM when set (for pi's terminal UI).
+#           Nothing else of the caller's environment.
 #   login   a new auth.json holding the entry of --model's provider from <auth-dir>/auth.json
 #           (default $PI_CODING_AGENT_DIR, else ~/.pi/agent) and no other. An api_key entry goes as
 #           {type, key}; an oauth entry goes with a placeholder for its refresh token and must have
@@ -110,7 +111,7 @@ if [ -f "$auth_dir/settings.json" ]; then
   jq -e 'if has("retry") then {retry} else empty end' "$auth_dir/settings.json" > "$home/pi-agent/settings.json" 2>/dev/null \
     || rm -f "$home/pi-agent/settings.json"
 fi
-vars=("PATH=${bunpath}${node:+${node%/*}:}${bin%/*}:/usr/bin:/bin" "HOME=$home" "TMPDIR=$home/tmp" "LANG=${LANG:-en_US.UTF-8}" "PI_CODING_AGENT_DIR=$home/pi-agent")
+vars=("PATH=${bunpath}${node:+${node%/*}:}${bin%/*}:/usr/bin:/bin" "HOME=$home" "TMPDIR=$home/tmp" "LANG=${LANG:-en_US.UTF-8}" "PI_CODING_AGENT_DIR=$home/pi-agent" ${TERM:+"TERM=$TERM"} ${COLORTERM:+"COLORTERM=$COLORTERM"})   # TERM: pi's terminal UI under pi-sandbox -i
 
 # Later rules win. Paths are realpaths (/private/…), which is what the sandbox matches on.
 profile="(version 1)(allow default)

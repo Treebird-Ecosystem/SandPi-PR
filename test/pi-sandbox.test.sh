@@ -52,6 +52,10 @@ PI_SANDBOX_AUTH_DIR="$T/auth2" "$BIN" -r "$T/wai" -m workersai/@cf/zai-org/glm-5
 check 'grep -q -- "--model workersai/@cf/zai-org/glm-5.3" "$T/wai/launcher/run.sh" && bash -n "$T/wai/launcher/run.sh"' "a Workers AI id with @ is accepted"
 check 'grep -q -- "--allow-local-port 18741 " "$T/wai/launcher/run.sh" && ! grep -q -- "--allow-local-port" "$R"' "-p passes --allow-local-port; without it there is none"
 
+check 'grep -q -- "pi --mode json --model" "$R" && [ -x "$T/work/launcher/watch.sh" ] && bash -n "$T/work/launcher/watch.sh"' "background jobs stream JSON events to the log, with a watch.sh to follow them"
+"$BIN" -r "$T/wi" -i --job solo --repo "$T/repo" --prompt p >/dev/null 2>&1
+check 'grep -q -- "-- pi --model" "$T/wi/launcher/run.sh" && ! grep -q -- "--mode json\|| cat >" "$T/wi/launcher/run.sh" && bash -n "$T/wi/launcher/run.sh"' "-i runs one job in the foreground on the terminal (no pipe, no json)"
+
 refuse() { "$BIN" "$@" >/dev/null 2>&1; [ $? = 2 ]; }
 check 'refuse -r "$T/w2"' "refuses with no job"
 check 'refuse -r "$T/w3" --repo "$T/repo" --job x --prompt p' "refuses --repo before --job"
@@ -62,6 +66,7 @@ check 'refuse -r /Users/nobody/pi-sandbox-test --job x --repo "$T/repo" --prompt
 NL=$'x\ntouch '"$T/pwned"' #'
 check 'refuse -r "$T/w7" -m "$NL" --job x --repo "$T/repo" --prompt p && [ ! -e "$T/w7" ] && [ ! -e "$T/pwned" ]' "refuses a newline in -m (it would be a line of run.sh)"
 check 'refuse -r "$T/w9" -p 80 --job x --repo "$T/repo" --prompt p && refuse -r "$T/w9" -p "1234;id" --job x --repo "$T/repo" --prompt p' "refuses -p below 1024 or not a number"
+check 'refuse -r "$T/w10" -i --job x --repo "$T/repo" --prompt p --job y --repo "$T/repo" --prompt q' "refuses -i with two jobs"
 check 'refuse -r "$T/w8" -t "low;id" --job x --repo "$T/repo" --prompt p' "refuses shell characters in -t"
 check 'refuse -r "$T/work" --job snow --repo "$T/repo" --prompt p' "refuses to reuse an existing job folder"
 
