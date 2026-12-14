@@ -3,6 +3,12 @@
 ## 2026-12-14
 
 ### Security
+- **A `-i` job could make the cleanup kill any of your processes** (introduced earlier the same day, in
+  `c965c67`). The cleanup read the job's process-group id from a file in the job's own HOME, which the job can
+  write: a job that wrote another group's id got it killed, and `-1` would have meant every process of yours.
+  The record now lives in a control folder the sandbox refuses the job to read or write, and only a plain id
+  above 1 is used. Found by a third independent review; a test now has a job aim the cleanup at a victim, which
+  must survive (under `c965c67` it was killed). A pid recorded at exit is no longer killed once reaped.
 - **A job could type commands into your terminal.** A sandboxed job shared the terminal it was started from,
   so it could push keystrokes into it (the TIOCSTI ioctl, via `/dev/tty`, its inherited stdin/stdout, or the
   terminal opened by path) for your shell to run after the job ended, and could read or write your other

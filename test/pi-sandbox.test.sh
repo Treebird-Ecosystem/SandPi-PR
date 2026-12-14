@@ -153,6 +153,13 @@ PL
   bg=$(tty_probe ""); fgt=$(tty_probe --foreground); left=$(pgrep -f '/bin/sleep 271' | wc -l | tr -d ' '); pkill -f '/bin/sleep 271'
   check '[[ "$bg" == *"devtty=refused"* && "$bg" == *"fd1=notty"* && "$bg" == *"fd2=notty"* && "$bg" == *"outer=refused"* && "$bg" == *"raw=no"* && "$bg" == *"OUTER-READ:[]"* && "$bg" != *PWNED* ]]' "sandboxed, background (run by hand in a terminal): no way into it (/dev/tty, fds 0-2 are not it, by path), no raw mode on it (${bg//$'\n'/ })"
   check '[[ "$fgt" == *"outer=refused"* && "$fgt" == *"raw=ok"* && "$fgt" == *"OUTER-READ:[]"* ]] && [ "$left" = 0 ]' "sandboxed, --foreground: its own pty only (raw mode works, the outer terminal is out of reach), leftovers killed (its injections echo in its own pty, not ours; $(grep PROBE <<<"$fgt") left=$left)"
+  # The -i cleanup must kill only the job's own group: a job that writes a victim's group id where the old code kept its
+  # record ($HOME/.tty), or hunts for the new one next to HOME, must not get that victim killed (third review: it did).
+  perl -MPOSIX -e 'POSIX::setsid(); exec "/bin/sleep", "3141"' & V=$!; sleep 0.3
+  printf '#!/bin/sh\necho "/dev/ttys999 %s" > "$HOME/.tty"\nfor c in "$(dirname "$HOME")"/isolated-ctl.*; do echo "/dev/ttys999 %s" > "$c/pty"; done 2>/dev/null\n' "$V" "$V" > "$T/work/snow/attack.sh"
+  (sleep 3) | perl -e 'alarm 20; exec @ARGV' script -q /dev/null /bin/bash -c "env -i HOME=$HOME PATH=/usr/bin:/bin TERM=xterm PI_CODING_AGENT_DIR=$T/auth ${BIN%/*}/isolated-run --foreground --work $T/work/snow --model prov/x -- /bin/sh $T/work/snow/attack.sh" > /dev/null 2>&1
+  sleep 0.5; kill -0 "$V" 2>/dev/null; victim=$?; kill "$V" 2>/dev/null; wait "$V" 2>/dev/null
+  check '[ "$victim" = 0 ]' "sandboxed, --foreground: a job cannot aim the cleanup at another process (a victim group it names survives)"
   # --allow-local-port against a real listener on 127.0.0.1: open with the port, blocked without or with another
   if command -v python3 >/dev/null; then
     python3 -c 'import socket,time;s=socket.socket();s.bind(("127.0.0.1",0));s.listen(9);print(s.getsockname()[1],flush=True);time.sleep(20)' > "$T/port" & LP=$!

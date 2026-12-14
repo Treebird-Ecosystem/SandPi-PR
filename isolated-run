@@ -78,8 +78,12 @@ case "$bin" in */node_modules/*) rt="${bin%%/node_modules/*}/node_modules" ;; *)
 node="$(command -v node)" && node="$(readlink -f "$node")" || node=""
 
 home="$(mktemp -d "${TMPDIR:-/tmp}/isolated-home.XXXXXX")" && home="$(real "$home")" || die "cannot make a throwaway HOME"
-child=""
-trap '[ -z "$child" ] || kill -KILL -- "-$child" 2>/dev/null || kill -KILL "$child" 2>/dev/null; rm -rf "$home"' EXIT   # it holds a key
+# ctl: this side's own notes (the -i pty and its process group). The job can neither read nor write it (profile
+# below): a value the job could write would choose which of your processes the cleanup kills.
+ctl="$(mktemp -d "${TMPDIR:-/tmp}/isolated-ctl.XXXXXX")" && ctl="$(real "$ctl")" || { rm -rf "$home"; die "cannot make a control folder"; }
+child=""; reaped=""
+# At exit: the job's process group (leftovers), or, before setsid made one, the pid; never a pid already reaped.
+trap '[ -z "$child" ] || kill -KILL -- "-$child" 2>/dev/null || { [ -n "$reaped" ] || kill -KILL "$child" 2>/dev/null; }; rm -rf "$home" "$ctl"' EXIT   # HOME holds a key
 trap '[ -z "$child" ] || { kill -TERM -- "-$child" || kill -TERM "$child"; sleep 1; kill -KILL -- "-$child" || kill -KILL "$child"; } 2>/dev/null; exit 143' TERM INT HUP   # no group yet (before setsid): the pid
 mkdir "$home/tmp" "$home/pi-agent" || die "cannot write the throwaway HOME"
 # bun alone on PATH: a job without it fetched bun's installer over 443 and ran it. A symlink to the
@@ -137,6 +141,9 @@ profile="(version 1)(allow default)
 (deny network-outbound (remote ip))
 (allow network-outbound (remote tcp \"*:443\"))${local_port:+
 (allow network-outbound (remote tcp \"localhost:$local_port\"))}"
+profile="$profile
+(deny file-read* file-write* (subpath (param \"CTL\")))
+(deny file-write* (path-ancestors (param \"CTL\")))"
 for i in ${deny[@]+"${!deny[@]}"}; do   # last: later rules win
   profile="$profile
 (deny file-read* file-write* (subpath (param \"DENY$i\")))
@@ -148,17 +155,18 @@ cd "$work" || die "cannot enter --work"
 # caller's environment gets through. No terminal is the job's but its own: a process that shares your
 # terminal can push keystrokes into it (TIOCSTI) for your shell to run after the job ends.
 pre=(/usr/bin/env -i "${vars[@]}" "$sbx" -p "$profile")
-rest=(-D "WORK=$work" -D "OBJ=$work/.git/objects" -D "RUNTIME=$rt" -D "FAKEHOME=$home" ${denyd[@]+"${denyd[@]}"} "$bin" "$@")
+rest=(-D "WORK=$work" -D "OBJ=$work/.git/objects" -D "RUNTIME=$rt" -D "FAKEHOME=$home" -D "CTL=$ctl" ${denyd[@]+"${denyd[@]}"} "$bin" "$@")
 if [ -n "${foreground:-}" ]; then
   # A fresh pty from script(1), outside the sandbox: pi's UI owns that one, never yours. The profile's TTY
   # is that pty; when the job ends, whatever is still attached to it (a dev server, a sleep &) is killed.
   /usr/bin/script -q /dev/null /bin/bash -c 'T=$(/usr/bin/tty) || exit 70; printf "%s %s\n" "$T" "$$" > "$1"; n=$2; shift 2
-    exec "${@:1:n}" -D "TTY=$T" "${@:n+1}"' bash "$home/.tty" "${#pre[@]}" "${pre[@]}" "${rest[@]}"
-  # Leftovers: script's child leads the pty's session and process group (its pid, written above), and what the job
-  # starts stays in that group, which outlives the pty: kill the group, then anything still on the pty. A job that
-  # calls setsid itself escapes both (still sandboxed); background mode has the same limit.
-  rc=$?; read -r t g < "$home/.tty" 2>/dev/null
-  [ -z "${g:-}" ] || kill -KILL -- "-$g" 2>/dev/null; [ -z "${t:-}" ] || /usr/bin/pkill -KILL -t "${t#/dev/}" 2>/dev/null
+    exec "${@:1:n}" -D "TTY=$T" "${@:n+1}"' bash "$ctl/pty" "${#pre[@]}" "${pre[@]}" "${rest[@]}"
+  # Leftovers: script's child leads the pty's session and process group (its pid, written above, before the sandbox,
+  # into ctl, which the job cannot touch), and what the job starts stays in that group, which outlives the pty: kill
+  # it. Only a plain pid above 1 (kill -- -1 would mean every process of yours). A job that calls setsid itself
+  # escapes (still sandboxed); background mode has the same limit. (pkill -t matches nothing on this macOS.)
+  rc=$?; read -r t g < "$ctl/pty" 2>/dev/null
+  [[ "${g:-}" =~ ^[0-9]+$ ]] && [ "$g" -gt 1 ] && kill -KILL -- "-$g" 2>/dev/null
   exit "$rc"   # the EXIT trap still removes HOME
 fi
 # Input: a pipe or file passes through (a prompt on stdin); a terminal does not: a job reading it would take
@@ -175,4 +183,5 @@ in=/dev/stdin; [ -t 0 ] && in=/dev/null
 child=$!
 wait "$child"; rc=$?
 while kill -0 "$child" 2>/dev/null; do wait "$child"; rc=$?; done   # a trapped signal ends the first wait early
+reaped=1
 exit "$rc"
