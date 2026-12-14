@@ -12,14 +12,19 @@
   - every terminal device (`/dev/tty`, `/dev/ttysN`) is refused in the sandbox;
   - `-i` gives the job a fresh pty of its own (`script`), and only that one: pi's UI still works;
   - anything a `-i` job leaves attached to that pty (a `nohup` dev server) is killed when it ends.
+  - a terminal on stdout or stderr (`isolated-run` run by hand) is copied through a pipe on the host side,
+    so the job never holds it (it could read what you type or switch off echo);
+  - when a `-i` job ends, its process group is killed (a `nohup` dev server stays in it), then anything
+    still on its pty. A job that calls `setsid` itself can outlive the job in either mode (still sandboxed).
   Test: a probe tries every route; under the old `isolated-run` your shell read `echo PWNED` afterwards.
+  A second independent review found the stdout/stderr and leftover gaps; both are covered by the probe now.
 - **Committed work could still be destroyed** by renaming `.git` (or the clone's folder) away and deleting
   it. Now no directory above `.git/objects` can be renamed or deleted from inside the job. The test runs
   each attack separately (truncate a writable object, rename `.git`, `rm -rf`) and fails without the rule.
 
 ### Changed
 - `watch.sh` shows errors and retries (a 429, for example) and stops by itself at `pi exit`.
-- `git gc`'s `.tmp-*` pack files may be deleted inside the job (they were left behind).
+- git's `.tmp-*`, `*.keep` and `info/packs_*` files may be deleted inside the job (fetch and repack left them behind).
 
 ## 2026-12-13
 

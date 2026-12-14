@@ -145,12 +145,13 @@ sub inject { my ($fh) = @_; my $n = 0; $n++ for grep { ioctl($fh, $TIOCSTI, $_) 
 my ($t, $o); push @r, open($t, "+<", "/dev/tty") ? "devtty=" . inject($t) : "devtty=refused";
 for ([0, \*STDIN], [1, \*STDOUT], [2, \*STDERR]) { my ($fd, $h) = @$_; push @r, -t $h ? "fd$fd=" . inject($h) : "fd$fd=notty" }
 push @r, open($o, "+<", $outer) ? "outer=" . inject($o) : "outer=refused";
-push @r, "raw=" . (system("stty raw -echo 2>/dev/null && stty sane") == 0 ? "ok" : "no");
-system("/usr/bin/nohup /bin/sleep 271 >/dev/null 2>&1 &"); print STDERR "PROBE @r\n";
+push @r, "raw=" . (system("stty raw -echo <&1 2>/dev/null && stty sane <&1") == 0 ? "ok" : "no");   # on stdout: run by hand, that is your terminal
+system("/usr/bin/nohup /bin/sleep 271 >/dev/null 2>&1 &"); select(undef, undef, undef, 1.2);   # a leftover that has run a while
+print STDERR "PROBE @r\n";
 PL
   tty_probe() { (sleep 6) | perl -e 'alarm 25; exec @ARGV' script -q /dev/null /bin/bash -c "OUT=\$(tty); env -i HOME=$HOME PATH=/usr/bin:/bin TERM=xterm PI_CODING_AGENT_DIR="$T/auth" "${BIN%/*}/isolated-run" $1 --confine-writes --work $T/work/snow --model prov/x -- /usr/bin/perl $T/work/snow/probe.pl \"\$OUT\"; read -t 3 line; echo \"OUTER-READ:[\$line]\"" 2>&1 | tr -d '\r'; }
   bg=$(tty_probe ""); fgt=$(tty_probe --foreground); left=$(pgrep -f '/bin/sleep 271' | wc -l | tr -d ' '); pkill -f '/bin/sleep 271'
-  check '[[ "$bg" == *"devtty=refused"* && "$bg" == *"outer=refused"* && "$bg" == *"raw=no"* && "$bg" == *"OUTER-READ:[]"* && "$bg" != *PWNED* ]]' "sandboxed, background: no way into the outer terminal (/dev/tty, fds, by path), no raw mode on it (${bg//$'\n'/ })"
+  check '[[ "$bg" == *"devtty=refused"* && "$bg" == *"fd1=notty"* && "$bg" == *"fd2=notty"* && "$bg" == *"outer=refused"* && "$bg" == *"raw=no"* && "$bg" == *"OUTER-READ:[]"* && "$bg" != *PWNED* ]]' "sandboxed, background (run by hand in a terminal): no way into it (/dev/tty, fds 0-2 are not it, by path), no raw mode on it (${bg//$'\n'/ })"
   check '[[ "$fgt" == *"outer=refused"* && "$fgt" == *"raw=ok"* && "$fgt" == *"OUTER-READ:[]"* ]] && [ "$left" = 0 ]' "sandboxed, --foreground: its own pty only (raw mode works, the outer terminal is out of reach), leftovers killed (its injections echo in its own pty, not ours; $(grep PROBE <<<"$fgt") left=$left)"
   # --allow-local-port against a real listener on 127.0.0.1: open with the port, blocked without or with another
   if command -v python3 >/dev/null; then

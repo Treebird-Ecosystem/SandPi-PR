@@ -79,8 +79,8 @@ node="$(command -v node)" && node="$(readlink -f "$node")" || node=""
 
 home="$(mktemp -d "${TMPDIR:-/tmp}/isolated-home.XXXXXX")" && home="$(real "$home")" || die "cannot make a throwaway HOME"
 child=""
-trap '[ -z "$child" ] || kill -KILL -- "-$child" 2>/dev/null; rm -rf "$home"' EXIT   # it holds a key
-trap '[ -z "$child" ] || { kill -TERM -- "-$child"; sleep 1; kill -KILL -- "-$child"; } 2>/dev/null; exit 143' TERM INT HUP
+trap '[ -z "$child" ] || kill -KILL -- "-$child" 2>/dev/null || kill -KILL "$child" 2>/dev/null; rm -rf "$home"' EXIT   # it holds a key
+trap '[ -z "$child" ] || { kill -TERM -- "-$child" || kill -TERM "$child"; sleep 1; kill -KILL -- "-$child" || kill -KILL "$child"; } 2>/dev/null; exit 143' TERM INT HUP   # no group yet (before setsid): the pid
 mkdir "$home/tmp" "$home/pi-agent" || die "cannot write the throwaway HOME"
 # bun alone on PATH: a job without it fetched bun's installer over 443 and ran it. A symlink to the
 # first bun outside /Users (unreadable in here), never the whole of /opt/homebrew/bin.
@@ -131,7 +131,7 @@ profile="(version 1)(allow default)
 (allow file-read* file-write* (literal \"/dev/tty\") (literal (param \"TTY\")))}
 (deny file-write-unlink (path-ancestors (param \"OBJ\")))
 (deny file-write-data file-write-mode file-write-unlink (subpath (param \"OBJ\")))
-(allow file-write-data file-write-mode file-write-unlink (require-all (subpath (param \"OBJ\")) (regex #\"/(tmp_[^/]*|\\.tmp-[^/]*|[^/]*\\.lock)\$\")))
+(allow file-write-data file-write-mode file-write-unlink (require-all (subpath (param \"OBJ\")) (regex #\"/(tmp_[^/]*|\\.tmp-[^/]*|packs_[^/]*|[^/]*\\.(lock|keep))\$\")))
 (deny network-outbound (remote unix-socket))
 (allow network-outbound (remote unix-socket (path-literal \"/private/var/run/mDNSResponder\")))
 (deny network-outbound (remote ip))
@@ -152,14 +152,22 @@ rest=(-D "WORK=$work" -D "OBJ=$work/.git/objects" -D "RUNTIME=$rt" -D "FAKEHOME=
 if [ -n "${foreground:-}" ]; then
   # A fresh pty from script(1), outside the sandbox: pi's UI owns that one, never yours. The profile's TTY
   # is that pty; when the job ends, whatever is still attached to it (a dev server, a sleep &) is killed.
-  /usr/bin/script -q /dev/null /bin/bash -c 'T=$(/usr/bin/tty) || exit 70; printf "%s\n" "$T" > "$1"; n=$2; shift 2
+  /usr/bin/script -q /dev/null /bin/bash -c 'T=$(/usr/bin/tty) || exit 70; printf "%s %s\n" "$T" "$$" > "$1"; n=$2; shift 2
     exec "${@:1:n}" -D "TTY=$T" "${@:n+1}"' bash "$home/.tty" "${#pre[@]}" "${pre[@]}" "${rest[@]}"
-  rc=$?; t="$(cat "$home/.tty" 2>/dev/null)"; [ -z "$t" ] || /usr/bin/pkill -KILL -t "${t#/dev/}" 2>/dev/null
+  # Leftovers: script's child leads the pty's session and process group (its pid, written above), and what the job
+  # starts stays in that group, which outlives the pty: kill the group, then anything still on the pty. A job that
+  # calls setsid itself escapes both (still sandboxed); background mode has the same limit.
+  rc=$?; read -r t g < "$home/.tty" 2>/dev/null
+  [ -z "${g:-}" ] || kill -KILL -- "-$g" 2>/dev/null; [ -z "${t:-}" ] || /usr/bin/pkill -KILL -t "${t#/dev/}" 2>/dev/null
   exit "$rc"   # the EXIT trap still removes HOME
 fi
 # Input: a pipe or file passes through (a prompt on stdin); a terminal does not: a job reading it would take
 # your keystrokes, and could set it raw. /dev/stdin, not <&0: a background command's stdin is /dev/null.
 in=/dev/stdin; [ -t 0 ] && in=/dev/null
+# Output: a terminal on stdout or stderr (isolated-run run by hand) goes through a pipe and cat on this side, so the
+# job never holds your terminal: with it, it could read what you type or switch off echo.
+[ -t 1 ] && exec 1> >(cat)
+[ -t 2 ] && exec 2> >(cat >&2)
 # A session of its own (setsid, so no controlling terminal), which is also a process group of its own:
 # a signal takes the job's children with it (kill -- -$child). Not set -m: a group leader cannot setsid.
 /usr/bin/perl -MPOSIX -e 'POSIX::setsid() == -1 and die "isolated-run: setsid: $!\n"; exec { $ARGV[0] } @ARGV or die "isolated-run: exec $ARGV[0]: $!\n"' \
