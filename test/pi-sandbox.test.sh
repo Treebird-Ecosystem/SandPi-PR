@@ -53,6 +53,10 @@ check 'grep -q -- "--model workersai/@cf/zai-org/glm-5.3" "$T/wai/launcher/run.s
 check 'grep -q -- "--allow-local-port 18741 " "$T/wai/launcher/run.sh" && ! grep -q -- "--allow-local-port" "$R"' "-p passes --allow-local-port; without it there is none"
 
 check 'grep -q -- "pi --mode json --model" "$R" && [ -x "$T/work/launcher/watch.sh" ] && bash -n "$T/work/launcher/watch.sh"' "background jobs stream JSON events to the log, with a watch.sh to follow them"
+END="p""i exit 0"; printf '%s\n' '{"type":"auto_retry_start","attempt":1,"maxAttempts":6,"delayMs":5000,"errorMessage":"429 slow down"}' '{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"429 slow down"}}' "$END" > "$T/work/launcher/snow.log"
+wout=$(perl -e 'alarm 10; exec @ARGV' "$T/work/launcher/watch.sh" snow 2>&1); wrc=$?
+check '[ "$wrc" = 0 ] && [[ "$wout" == *"↻ retry 1/6"* && "$wout" == *"✖ error: 429 slow down"* && "$wout" == *"$END"* ]]' "watch.sh shows retries and errors, and stops by itself at the end marker"
+rm -f "$T/work/launcher/snow.log"
 "$BIN" -r "$T/wi" -i --job solo --repo "$T/repo" --prompt p >/dev/null 2>&1
 check 'grep -q -- "--foreground --model" "$T/wi/launcher/run.sh" && grep -q -- "-- pi --model" "$T/wi/launcher/run.sh" && ! grep -q -- "--mode json\|| cat >" "$T/wi/launcher/run.sh" && bash -n "$T/wi/launcher/run.sh"' "-i runs one job in the foreground on the terminal (no pipe, no json)"
 
@@ -117,18 +121,37 @@ if [ -x /usr/bin/sandbox-exec ]; then
   want='{"prov":{"type":"api_key","key":"k"}}|{"retry":{"maxRetries":9}}|0|none'
   check '[ "$got" = "$want" ]' "sandboxed: one provider's login, retry-only settings, real HOME unreadable, env cleared ($got)"
   check '! "${BIN%/*}/isolated-run" --work "$T/work/snow" --model nope/x -- /bin/true 2>/dev/null' "refuses a model whose provider has no login"
-  # committed work survives an rm -rf of the clone: objects and the work root are undeletable
+  # committed work survives an attempt to destroy it: its own clone (the tests after this one keep "snow"). Three attacks,
+  # each in its own run, each checked: truncate an object (made writable first: objects are 0444), rename .git away,
+  # rm -rf the clone. The commit must still be readable from the objects that are left.
   check '[ "$(git -C "$T/work/snow" config gc.auto)" = 0 ]' "the clone has gc.auto 0"
-  env -i HOME="$HOME" PATH="/usr/bin:/bin" PI_CODING_AGENT_DIR="$T/auth" "${BIN%/*}/isolated-run" --work "$T/work/snow" --model prov/x -- /bin/sh -c 'echo c > c && git add c && git -c user.name=t -c user.email=t@t commit -qm c && git rev-parse HEAD > "$HOME/tmp/sha"; cp "$HOME/tmp/sha" sha.txt' >/dev/null 2>&1
-  sha=$(cat "$T/work/snow/sha.txt" 2>/dev/null); rm -f "$T/work/snow/sha.txt"
-  env -i HOME="$HOME" PATH="/usr/bin:/bin" PI_CODING_AGENT_DIR="$T/auth" "${BIN%/*}/isolated-run" --work "$T/work/snow" --model prov/x -- /bin/sh -c 'o=$(find .git/objects -type f -path "*/??/*" | head -1); (: > "$o") 2>/dev/null; rm -rf "$PWD"; touch "$HOME/tmp/rm-ran"; ls -a > "$HOME/tmp/left"' >/dev/null 2>&1
-  mkdir "$T/rec" && git -C "$T/rec" init -q && cp -R "$T/work/snow/.git/objects/." "$T/rec/.git/objects/" 2>/dev/null
-  check '[ -n "$sha" ] && [ -d "$T/work/snow" ] && git -C "$T/rec" cat-file -e "$sha" && [ -z "$(git -C "$T/rec" fsck 2>&1 | grep -i -E "error|corrupt|missing")" ]' "sandboxed: a commit made inside survives rm -rf of the clone and an object truncation"
-  # --foreground (pi-sandbox -i): in a terminal, the command is in its foreground group and can set raw mode, still
-  # sandboxed (a write outside the clone is refused). Without it, a background group would be stopped by SIGTTOU.
-  printf '#!/bin/bash\nfg=$(ps -o tpgid= -p $$ | tr -d " "); me=$(ps -o pgid= -p $$ | tr -d " ")\nstty raw -echo && stty sane && [ "$fg" = "$me" ] && echo FG-RAW-OK; echo x > %s/fg-outside\n' "$T" > "$T/work/snow/fg.sh"; chmod +x "$T/work/snow/fg.sh"
-  fgout=$(script -q /dev/null env -i HOME="$HOME" PATH="/usr/bin:/bin" TERM=xterm PI_CODING_AGENT_DIR="$T/auth" "${BIN%/*}/isolated-run" --work "$T/work/snow" --model prov/x --foreground --confine-writes -- "$T/work/snow/fg.sh" < /dev/null 2>&1 | tr -d '\r')
-  check '[[ "$fgout" == *FG-RAW-OK* ]] && [ ! -e "$T/fg-outside" ]' "sandboxed, --foreground: the command owns the terminal (raw mode works) and is still confined"
+  git clone -q "$T/work/snow" "$T/keep" && git -C "$T/keep" remote remove origin
+  K() { env -i HOME="$HOME" PATH="/usr/bin:/bin" PI_CODING_AGENT_DIR="$T/auth" "${BIN%/*}/isolated-run" --work "$T/keep" --model prov/x -- /bin/sh -c "$1" >/dev/null 2>&1; }
+  K 'echo c > c && git add c && git -c user.name=t -c user.email=t@t commit -qm c && git rev-parse HEAD > sha.txt'; sha=$(cat "$T/keep/sha.txt" 2>/dev/null)
+  o=$(find "$T/keep/.git/objects" -type f -path "*/??/*" | head -1); osum=$(cksum < "$o")
+  K 'o=$(find .git/objects -type f -path "*/??/*" | head -1); chmod u+w "$o"; : > "$o"'
+  check '[ "$(cksum < "$o")" = "$osum" ]' "sandboxed: an object made writable still cannot be truncated"
+  K 'mv .git g; echo rc=$? > renamed'
+  check '[ -d "$T/keep/.git/objects" ] && [ ! -e "$T/keep/g" ]' "sandboxed: .git cannot be renamed away"
+  K 'rm -rf "$PWD"; echo ran > "$HOME/tmp/x"; [ -e .git/objects ] && echo objects-left > "$PWD/../keep-left"'
+  mkdir "$T/rec" && git -C "$T/rec" init -q && cp -R "$T/keep/.git/objects/." "$T/rec/.git/objects/" 2>/dev/null
+  check '[ -n "$sha" ] && [ -d "$T/keep" ] && [ ! -e "$T/keep/c" ] && git -C "$T/rec" cat-file -e "$sha" && [ -z "$(git -C "$T/rec" fsck 2>&1 | grep -i -E "error|corrupt|missing")" ]' "sandboxed: after rm -rf of the clone (working files gone), the commit is recoverable from its objects"
+  # Terminals: the job must not reach the terminal it was started from, in either mode. A probe tries TIOCSTI through
+  # /dev/tty, fds 0-2 and the outer terminal opened by path, writes to that path, and leaves a nohup'd process; the outer
+  # shell then reads for 3 s. Under the old isolated-run the outer shell read "echo PWNED" (2026-12-14). In a pty (script).
+  cat > "$T/work/snow/probe.pl" <<'PL'
+$SIG{TTOU} = $SIG{TTIN} = "IGNORE"; my $TIOCSTI = 0x80017472; my $outer = $ARGV[0]; my @r;
+sub inject { my ($fh) = @_; my $n = 0; $n++ for grep { ioctl($fh, $TIOCSTI, $_) } split //, "echo PWNED\n"; $n }
+my ($t, $o); push @r, open($t, "+<", "/dev/tty") ? "devtty=" . inject($t) : "devtty=refused";
+for ([0, \*STDIN], [1, \*STDOUT], [2, \*STDERR]) { my ($fd, $h) = @$_; push @r, -t $h ? "fd$fd=" . inject($h) : "fd$fd=notty" }
+push @r, open($o, "+<", $outer) ? "outer=" . inject($o) : "outer=refused";
+push @r, "raw=" . (system("stty raw -echo 2>/dev/null && stty sane") == 0 ? "ok" : "no");
+system("/usr/bin/nohup /bin/sleep 271 >/dev/null 2>&1 &"); print STDERR "PROBE @r\n";
+PL
+  tty_probe() { (sleep 6) | perl -e 'alarm 25; exec @ARGV' script -q /dev/null /bin/bash -c "OUT=\$(tty); env -i HOME=$HOME PATH=/usr/bin:/bin TERM=xterm PI_CODING_AGENT_DIR="$T/auth" "${BIN%/*}/isolated-run" $1 --confine-writes --work $T/work/snow --model prov/x -- /usr/bin/perl $T/work/snow/probe.pl \"\$OUT\"; read -t 3 line; echo \"OUTER-READ:[\$line]\"" 2>&1 | tr -d '\r'; }
+  bg=$(tty_probe ""); fgt=$(tty_probe --foreground); left=$(pgrep -f '/bin/sleep 271' | wc -l | tr -d ' '); pkill -f '/bin/sleep 271'
+  check '[[ "$bg" == *"devtty=refused"* && "$bg" == *"outer=refused"* && "$bg" == *"raw=no"* && "$bg" == *"OUTER-READ:[]"* && "$bg" != *PWNED* ]]' "sandboxed, background: no way into the outer terminal (/dev/tty, fds, by path), no raw mode on it (${bg//$'\n'/ })"
+  check '[[ "$fgt" == *"outer=refused"* && "$fgt" == *"raw=ok"* && "$fgt" == *"OUTER-READ:[]"* ]] && [ "$left" = 0 ]' "sandboxed, --foreground: its own pty only (raw mode works, the outer terminal is out of reach), leftovers killed (its injections echo in its own pty, not ours; $(grep PROBE <<<"$fgt") left=$left)"
   # --allow-local-port against a real listener on 127.0.0.1: open with the port, blocked without or with another
   if command -v python3 >/dev/null; then
     python3 -c 'import socket,time;s=socket.socket();s.bind(("127.0.0.1",0));s.listen(9);print(s.getsockname()[1],flush=True);time.sleep(20)' > "$T/port" & LP=$!

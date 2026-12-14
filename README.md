@@ -8,7 +8,8 @@ review the branches it made.
 - **`pi-sandbox`** sets up one clone per job (only the base commit's history, no remote) and writes a
   `run.sh` for you to start. It never starts a model itself.
 - **`isolated-run`** is what `run.sh` runs each job under: `sandbox-exec`, a cleared environment, a
-  throwaway HOME, `/Users` unreadable, writes confined to the job's clone, outbound TCP 443 only.
+  throwaway HOME, `/Users` unreadable, writes confined to the job's clone, outbound TCP 443 only, and no
+  access to your terminal (a job can't type into it; `-i` gets a fresh terminal of its own).
 - **`pi-wizard`** asks for the jobs interactively and runs `pi-sandbox` for you.
 
 macOS only (`sandbox-exec`). Needs `bash`, `git`, `jq` and pi.

@@ -32,9 +32,10 @@
 #           models.json goes when no apiKey or credential-named header looks like a secret.
 #           Of settings.json only the retry block goes: the rest can name packages, extensions or a
 #           shell prefix, which are code.
-# --foreground: run the command in this terminal's process group, for pi's terminal UI (pi-sandbox -i).
-#   Without it the command gets a process group of its own, which a signal kills whole, but a
-#   background group cannot take the terminal: pi's UI then neither reads keys nor sets raw mode.
+# terminals  none: /dev/tty and every /dev/ttysN are refused, and the job runs in a session of its own with no
+#           controlling terminal, so it can neither type into your terminal (TIOCSTI) nor read or write
+#           your other terminal windows. --foreground (pi-sandbox -i): the job gets a fresh pty from script(1)
+#           and that pty only, so pi's UI works; anything left attached to it is killed when the job ends.
 # --status-out gets the reason of a refusal, so a caller can log it without reading pi's output.
 # Known limit: pi's tools run inside the same sandbox as pi, so the model can read the key it was
 # given and, with a shell and HTTPS, send it out. Give jobs a key made for them, restricted and rotatable.
@@ -126,9 +127,11 @@ profile="(version 1)(allow default)
 (deny file-write* (subpath \"/\"))
 (allow file-write* (subpath (param \"WORK\")) (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/tty\") (literal \"/dev/dtracehelper\") (subpath \"/dev/fd\") (regex #\"^/dev/ttys[0-9]+\$\"))}
 (allow file-write* (subpath (param \"FAKEHOME\")))
-(deny file-write-unlink (literal (param \"WORK\")))
+(deny file-read* file-write* (literal \"/dev/tty\") (regex #\"^/dev/ttys[0-9]+\$\"))${foreground:+
+(allow file-read* file-write* (literal \"/dev/tty\") (literal (param \"TTY\")))}
+(deny file-write-unlink (path-ancestors (param \"OBJ\")))
 (deny file-write-data file-write-mode file-write-unlink (subpath (param \"OBJ\")))
-(allow file-write-data file-write-mode file-write-unlink (require-all (subpath (param \"OBJ\")) (regex #\"/(tmp_[^/]*|[^/]*\\.lock)\$\")))
+(allow file-write-data file-write-mode file-write-unlink (require-all (subpath (param \"OBJ\")) (regex #\"/(tmp_[^/]*|\\.tmp-[^/]*|[^/]*\\.lock)\$\")))
 (deny network-outbound (remote unix-socket))
 (allow network-outbound (remote unix-socket (path-literal \"/private/var/run/mDNSResponder\")))
 (deny network-outbound (remote ip))
@@ -141,13 +144,26 @@ for i in ${deny[@]+"${!deny[@]}"}; do   # last: later rules win
 done
 
 cd "$work" || die "cannot enter --work"
-# Not exec: the throwaway HOME holds a key and has to be removed afterwards. Its own process group,
-# so a signal takes pi's children with it. env -i: nothing of the caller's environment gets through.
-run=(/usr/bin/env -i "${vars[@]}" "$sbx" -p "$profile" -D "WORK=$work" -D "OBJ=$work/.git/objects" -D "RUNTIME=$rt" -D "FAKEHOME=$home"
-     ${denyd[@]+"${denyd[@]}"} "$bin" "$@")
-if [ -n "${foreground:-}" ]; then "${run[@]}"; exit $?; fi   # the EXIT trap still removes HOME
-set -m
-"${run[@]}" <&0 &
+# Not exec: the throwaway HOME holds a key and has to be removed afterwards. env -i: nothing of the
+# caller's environment gets through. No terminal is the job's but its own: a process that shares your
+# terminal can push keystrokes into it (TIOCSTI) for your shell to run after the job ends.
+pre=(/usr/bin/env -i "${vars[@]}" "$sbx" -p "$profile")
+rest=(-D "WORK=$work" -D "OBJ=$work/.git/objects" -D "RUNTIME=$rt" -D "FAKEHOME=$home" ${denyd[@]+"${denyd[@]}"} "$bin" "$@")
+if [ -n "${foreground:-}" ]; then
+  # A fresh pty from script(1), outside the sandbox: pi's UI owns that one, never yours. The profile's TTY
+  # is that pty; when the job ends, whatever is still attached to it (a dev server, a sleep &) is killed.
+  /usr/bin/script -q /dev/null /bin/bash -c 'T=$(/usr/bin/tty) || exit 70; printf "%s\n" "$T" > "$1"; n=$2; shift 2
+    exec "${@:1:n}" -D "TTY=$T" "${@:n+1}"' bash "$home/.tty" "${#pre[@]}" "${pre[@]}" "${rest[@]}"
+  rc=$?; t="$(cat "$home/.tty" 2>/dev/null)"; [ -z "$t" ] || /usr/bin/pkill -KILL -t "${t#/dev/}" 2>/dev/null
+  exit "$rc"   # the EXIT trap still removes HOME
+fi
+# Input: a pipe or file passes through (a prompt on stdin); a terminal does not: a job reading it would take
+# your keystrokes, and could set it raw. /dev/stdin, not <&0: a background command's stdin is /dev/null.
+in=/dev/stdin; [ -t 0 ] && in=/dev/null
+# A session of its own (setsid, so no controlling terminal), which is also a process group of its own:
+# a signal takes the job's children with it (kill -- -$child). Not set -m: a group leader cannot setsid.
+/usr/bin/perl -MPOSIX -e 'POSIX::setsid() == -1 and die "isolated-run: setsid: $!\n"; exec { $ARGV[0] } @ARGV or die "isolated-run: exec $ARGV[0]: $!\n"' \
+  "${pre[@]}" "${rest[@]}" < "$in" &
 child=$!
 wait "$child"; rc=$?
 while kill -0 "$child" 2>/dev/null; do wait "$child"; rc=$?; done   # a trapped signal ends the first wait early

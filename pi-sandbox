@@ -132,15 +132,22 @@ q() { printf '%q' "$1"; }
   fi
   echo 'cat "$C/back.txt"'
 } > "$C/run.sh"
-# watch.sh [job]: a job's log as readable text, live: the model's words, each tool call, and the end marker.
+# watch.sh [job]: a job's log as readable text, live: the model's words, each tool call, errors and retries, and the
+# end marker, where it stops. tail -f through a fifo, so the tail can be killed once jq stops (bash 3.2: no $! for <(…)).
 {
   echo '#!/usr/bin/env bash'
   echo "C=$(q "$C"); j=\"\${1:-$(q "${names[0]}")}\""
   echo '[ -e "$C/$j.log" ] || { echo "no log yet for $j (has run.sh started?)" >&2; exit 1; }'
-  echo 'tail -n +1 -f "$C/$j.log" | jq -R -j --unbuffered '"'"'(try fromjson catch null) as $e | if $e == null then . + "\n"'
+  echo 'f=$(mktemp -u "${TMPDIR:-/tmp}/watch.XXXXXX"); mkfifo "$f" || exit 1'
+  echo 'tail -n +1 -f "$C/$j.log" > "$f" & tp=$!; disown $tp; trap '"'"'kill $tp 2>/dev/null; rm -f "$f"'"'"' EXIT'
+  echo 'jq -R -j --unbuffered '"'"'(try fromjson catch null) as $e | if $e == null then (. + "\n"), (if startswith("pi exit") then halt else empty end)'
   echo '  elif $e.type == "message_update" then ($e.assistantMessageEvent | if .type == "text_delta" then .delta elif .type == "text_end" then "\n"'
-  echo '    elif .type == "thinking_start" then "\n· thinking…\n" elif .type == "toolcall_end" then "\n▶ \(.toolCall.name): \(.toolCall.arguments.command // .toolCall.arguments.path // "" | tostring | .[0:200])\n" else empty end)'
-  echo '  else empty end'"'"
+  echo '    elif .type == "thinking_start" then "\n· thinking…\n" elif .type == "toolcall_end" then "\n▶ \(.toolCall.name): \(.toolCall.arguments.command // .toolCall.arguments.path // "" | tostring | .[0:200])\n"'
+  echo '    elif .type == "error" then "\n✖ \(.reason // "error"): \(.error.errorMessage // .error.message // "")\n" else empty end)'
+  echo '  elif $e.type == "message_end" and ($e.message.stopReason == "error" or $e.message.stopReason == "aborted") then "\n✖ \($e.message.stopReason): \($e.message.errorMessage // "")\n"'
+  echo '  elif $e.type == "auto_retry_start" then "\n↻ retry \($e.attempt)/\($e.maxAttempts) in \($e.delayMs) ms: \($e.errorMessage // "")\n"'
+  echo '  elif $e.type == "auto_retry_end" and ($e.success | not) then "\n✖ retries exhausted: \($e.finalError // "")\n"'
+  echo '  else empty end'"'"' < "$f"'
 } > "$C/watch.sh"
 chmod +x "$C/watch.sh"
 chmod +x "$C/run.sh"

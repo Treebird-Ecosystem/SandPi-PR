@@ -1,5 +1,26 @@
 # Changelog
 
+## 2026-12-14
+
+### Security
+- **A job could type commands into your terminal.** A sandboxed job shared the terminal it was started from,
+  so it could push keystrokes into it (the TIOCSTI ioctl, via `/dev/tty`, its inherited stdin/stdout, or the
+  terminal opened by path) for your shell to run after the job ended, and could read or write your other
+  terminal windows. Both modes were affected; `-i` most directly. Now:
+  - background jobs run in a session of their own (`setsid`) with no controlling terminal, and a terminal
+    on stdin is not passed in;
+  - every terminal device (`/dev/tty`, `/dev/ttysN`) is refused in the sandbox;
+  - `-i` gives the job a fresh pty of its own (`script`), and only that one: pi's UI still works;
+  - anything a `-i` job leaves attached to that pty (a `nohup` dev server) is killed when it ends.
+  Test: a probe tries every route; under the old `isolated-run` your shell read `echo PWNED` afterwards.
+- **Committed work could still be destroyed** by renaming `.git` (or the clone's folder) away and deleting
+  it. Now no directory above `.git/objects` can be renamed or deleted from inside the job. The test runs
+  each attack separately (truncate a writable object, rename `.git`, `rm -rf`) and fails without the rule.
+
+### Changed
+- `watch.sh` shows errors and retries (a 429, for example) and stops by itself at `pi exit`.
+- `git gc`'s `.tmp-*` pack files may be deleted inside the job (they were left behind).
+
 ## 2026-12-13
 
 ### Added
